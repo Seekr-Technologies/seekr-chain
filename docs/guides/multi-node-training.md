@@ -186,7 +186,7 @@ resources:
 
 `host_network` controls whether pods share the host's network namespace. It defaults to `false`.
 
-Enable it when your job needs direct access to InfiniBand or RoCE devices for high-bandwidth cross-node communication (e.g. NCCL collective ops during distributed training) and your cluster does not have an SR-IOV or RDMA device plugin configured:
+Enable it when your job needs host InfiniBand or RoCE interfaces for high-bandwidth cross-node communication (e.g. NCCL collectives). A shared RDMA device plugin exposes devices but does not necessarily move their network interfaces into the pod network namespace, so host networking may still be required:
 
 ```yaml
 resources:
@@ -194,6 +194,93 @@ resources:
   num_nodes: 1
   host_network: true
 ```
+
+### Pod-network RDMA with Multus
+
+On clusters with Multus and suitable preconfigured NetworkAttachmentDefinitions,
+the `annotations` workflow or step field can request secondary networks without sharing
+the host network namespace:
+
+```yaml
+annotations:
+  k8s.v1.cni.cncf.io/networks: "example-networks/rdma-network-a,example-networks/rdma-network-b"
+resources:
+  num_nodes: 2
+  gpus_per_node: 8
+  gpu_type: amd.com/gpu
+  devices:
+    rdma/hca_shared_devices_a: 1
+  host_network: false
+  security:
+    privileged: false
+    capabilities: ["IPC_LOCK"]
+```
+
+`annotations` is a generic mapping of Kubernetes annotation keys to string
+values (including JSON or multiline strings), outside `resources`. It is optional;
+omitted or empty mappings add no annotations. Workflow annotations are inherited by
+every worker pod, and step annotations override matching workflow keys for all roles
+in that step. They are not applied to the controller, JobSet, or Job metadata.
+Chain validates key syntax but does not interpret values or impose network-specific
+constraints, including restrictions on `host_network`. In contrast, workflow `labels`
+also apply to the controller; merged workflow and step labels apply to worker
+JobSets and pods, with step labels taking precedence.
+
+For Multus, names without a namespace refer to NetworkAttachmentDefinitions in the
+workload namespace; use `namespace/name` for other namespaces. These attachments do not create
+NADs, configure CNI, or replace device requests: the cluster must already support
+the requested networks and RDMA devices. The names above are illustrative; replace
+them with the NetworkAttachmentDefinitions configured by your cluster administrator.
+
+### RDMA Device Requests Without Privileged Mode
+
+When the cluster has an RDMA device plugin, request its advertised extended resource
+instead of granting privileged access to the container:
+
+```yaml
+resources:
+  num_nodes: 2
+  gpus_per_node: 8
+  gpu_type: amd.com/gpu
+  devices:
+    rdma/hca_shared_devices_a: 1
+  security:
+    privileged: false
+    capabilities: ["IPC_LOCK"]
+  host_network: true
+```
+
+`devices` maps device-plugin names to positive integer counts **per node**.
+Chain adds these to both requests and limits, alongside CPU, memory, and GPU resources.
+Use the resource name advertised by your cluster; the name above illustrates a
+shared RDMA plugin resource. One shared allocation exposes the plugin's selected
+HCAs; it does not mean one physical NIC.
+
+GPU resource names are allowed in `devices`, but prefer the existing
+`gpu_type`/`gpus_per_node` fields: only those fields enable AUTO sizing and
+populate `GPUS_PER_NODE` and GPU hostfile slots. Chain does not recognize or count
+GPUs from `devices`. If a device key matches the selected `gpu_type`, Chain warns
+and ignores that entry, using `gpus_per_node` instead—even when that count is
+zero. Other device keys are requested unchanged.
+
+The image still needs compatible verbs libraries and RCCL/NCCL. For diagnostics,
+set step environment variables `NCCL_DEBUG=INFO` and `NCCL_NET=IB` to require the
+verbs transport rather than silently falling back to sockets. Check the logs for
+`NET/IB` and `GDRDMA`, not just successful job completion.
+
+Some container runtimes impose a low memory-lock limit, so RDMA memory registration
+may require `security.capabilities: [IPC_LOCK]`. Chain adds these capabilities only
+to the main container, not init containers or sidecars.
+
+Use an image with verbs libraries and RCCL/NCCL compatible with your hardware and
+container networking. Newer RCCL versions can handle GID entries that are unmapped
+inside containers. Prefer upgrading over hard-coding `NCCL_IB_GID_INDEX`: valid GID
+indices depend on the cluster and network configuration.
+
+Device requests alone may not enable pod-network RDMA. If queue-pair setup fails
+with `No such device`, verify that the required network interfaces are available
+inside the pod, and configure suitable network attachments or host networking with
+your cluster administrator. Benchmark on idle nodes to establish a reliable baseline.
 
 ## Best Practices
 
