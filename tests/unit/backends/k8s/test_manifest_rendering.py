@@ -1,11 +1,14 @@
 """Tests for Jinja2 template rendering of Argo/JobSet manifests."""
 
+import warnings
+
+import pytest
 import yaml
 
 from seekr_chain.backends.k8s import jobset, render
 from seekr_chain.backends.k8s.job_info import get_job_info
 from seekr_chain.backends.k8s.jobset import _DEFAULT_INIT_IMAGE, build_jobset_context
-from seekr_chain.config import WorkflowConfig
+from seekr_chain.config import GPUType, WorkflowConfig
 from seekr_chain.user_config import UserConfig
 
 DATASTORE_ROOT = "s3://test-bucket/seekr-chain/"
@@ -36,6 +39,40 @@ def _fake_job_info():
 
 
 class TestJobsetTemplateRendering:
+    def test_devices_render_alongside_gpus_without_privilege(self, tmp_path):
+        config = _minimal_config()
+        config.steps[0].resources.gpus_per_node = 8
+        config.steps[0].resources.gpu_type = GPUType.amd
+        config.steps[0].resources.devices = {"rdma/hca_shared_devices_a": 1}
+        config.steps[0].resources.security.capabilities = ["IPC_LOCK"]
+        _, context = build_jobset_context(
+            workflow_config=config,
+            step_index=0,
+            job_info=_fake_job_info(),
+            workflow_name="ab1234",
+            workflow_secrets=[],
+            interactive=False,
+            assets_path=tmp_path / "assets",
+        )
+        manifest = yaml.safe_load(render.render("jobset.yaml.j2", context))
+        pod = manifest["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
+        main = pod["containers"][0]
+        assert main["securityContext"]["privileged"] is False
+        assert main["securityContext"]["capabilities"] == {"add": ["IPC_LOCK"]}
+        for init in pod["initContainers"]:
+            assert "capabilities" not in init.get("securityContext", {})
+        for sidecar in pod["containers"][1:]:
+            assert "capabilities" not in sidecar.get("securityContext", {})
+        assert main["resources"]["requests"] == main["resources"]["limits"]
+        assert main["resources"]["limits"] == {
+            "cpu": 4,
+            "memory": "8Gi",
+            "ephemeral-storage": "10Gi",
+            "amd.com/gpu": 8,
+            "rdma/hca_shared_devices_a": 1,
+        }
+        assert "rdma/hca_shared_devices_a" not in pod["initContainers"][0].get("resources", {}).get("limits", {})
+
     def test_uses_configured_step_service_account(self, tmp_path):
         config = _minimal_config()
 
@@ -635,6 +672,7 @@ class TestJobsetTemplateRendering:
         privileged = main_container["securityContext"]["privileged"]
         # Must be a native Python bool (parsed from YAML true/false), not a string
         assert isinstance(privileged, bool)
+        assert "capabilities" not in main_container["securityContext"]
 
 
 class TestJobsetEnvAndConfig:
@@ -1533,3 +1571,176 @@ class TestDatastoreEndpointAndRegionRendering:
 
         s3_entries = [e for e in main_env_list if e["name"] == "S3_ENDPOINT_URL"]
         assert s3_entries == [{"name": "S3_ENDPOINT_URL", "value": "user-endpoint"}]
+
+
+@pytest.mark.parametrize("multi_role", [False, True])
+@pytest.mark.parametrize("annotations", [None, {}, {"example.com/inherited": "workflow", "override": "old"}])
+def test_annotations_merge_and_worker_only(tmp_path, multi_role, annotations):
+    step_annotations = {
+        "override": "step",
+        "k8s.v1.cni.cncf.io/networks": ",".join(f"infra/rdma-rail-{i}" for i in range(8)),
+        "json": '{"key": [true, null, 12]}',
+        "multiline": "first\nsecond: line\n",
+        "boolean": "true",
+        "null": "null",
+        "number": "123",
+        "long": "x" * 100,
+        "empty": "",
+    }
+    roles = [{"name": name, "image": "ubuntu", "script": "true"} for name in ("trainer", "evaluator")]
+    step = {"name": "train", "roles": roles} if multi_role else {**roles[0], "name": "train"}
+    step["annotations"] = step_annotations
+    config = _minimal_config(annotations=annotations, steps=[step])
+    _, context = build_jobset_context(
+        workflow_config=config,
+        step_index=0,
+        job_info=_fake_job_info(),
+        workflow_name="ab1234",
+        workflow_secrets=[],
+        interactive=False,
+        assets_path=tmp_path / "assets",
+    )
+    manifest = yaml.safe_load(render.render("jobset.yaml.j2", context))
+    assert "annotations" not in manifest["metadata"]
+    for job in manifest["spec"]["replicatedJobs"]:
+        assert "annotations" not in job.get("metadata", {})
+        assert "annotations" not in job["template"].get("metadata", {})
+        pod = job["template"]["spec"]["template"]
+        assert pod["metadata"]["annotations"] == {**(annotations or {}), **step_annotations}
+        # Exact equivalent of the old list | join(",") rendering.
+        assert pod["metadata"]["annotations"]["k8s.v1.cni.cncf.io/networks"] == ",".join(
+            [f"infra/rdma-rail-{i}" for i in range(8)]
+        )
+        assert pod["spec"]["hostNetwork"] is False
+
+
+@pytest.mark.parametrize("annotations", [None, {}, {"key": "workflow"}])
+@pytest.mark.parametrize("step_annotations", [None, {}])
+def test_annotations_inheritance_and_empty_rendering(tmp_path, annotations, step_annotations):
+    config = _minimal_config(annotations=annotations)
+    config.steps[0].annotations = step_annotations
+    _, context = build_jobset_context(
+        workflow_config=config,
+        step_index=0,
+        job_info=_fake_job_info(),
+        workflow_name="ab1234",
+        workflow_secrets=[],
+        interactive=False,
+        assets_path=tmp_path / "assets",
+    )
+    manifest = yaml.safe_load(render.render("jobset.yaml.j2", context))
+    pod = manifest["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    assert pod["metadata"].get("annotations", {}) == (annotations or {})
+    if not annotations:
+        assert "annotations" not in pod["metadata"]
+
+
+class TestGPUResourceRendering:
+    @staticmethod
+    def _workflow(resources):
+        return _minimal_config(
+            steps=[{"name": "run", "image": "ubuntu:24.04", "script": "echo hello", "resources": resources}],
+        )
+
+    @staticmethod
+    def _render(config, tmp_path):
+        _, context = jobset.build_jobset_context(
+            workflow_config=config,
+            step_index=0,
+            job_info=_fake_job_info(),
+            workflow_name="ab1234",
+            workflow_secrets=[],
+            interactive=False,
+            assets_path=tmp_path / "assets",
+        )
+        manifest = yaml.safe_load(render.render("jobset.yaml.j2", context))
+        return manifest["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
+
+    @pytest.mark.parametrize("legacy_count", [0, 4, 8])
+    def test_legacy_gpu_count_wins_in_requests_limits_env_and_hostfile(self, tmp_path, legacy_count):
+        with pytest.warns(UserWarning, match="matches gpu_type"):
+            config = self._workflow(
+                {
+                    "gpu_type": "amd.com/gpu",
+                    "gpus_per_node": legacy_count,
+                    "devices": {"amd.com/gpu": 8, "rdma/hca_shared_devices_a": 1},
+                }
+            )
+
+        # The retained device mapping must be ignored at render time without a second warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            pod = self._render(config, tmp_path)
+        main = next(c for c in pod["containers"] if c["name"] == "main")
+        for kind in ("requests", "limits"):
+            if legacy_count:
+                assert main["resources"][kind]["amd.com/gpu"] == legacy_count
+            else:
+                assert "amd.com/gpu" not in main["resources"][kind]
+            assert main["resources"][kind]["rdma/hca_shared_devices_a"] == 1
+        assert next(e["value"] for e in main["env"] if e["name"] == "GPUS_PER_NODE") == str(legacy_count)
+        hostfile = (tmp_path / "assets/step=run/role=main/hostfile").read_text()
+        assert f"slots={legacy_count}\n" in hostfile
+
+    def test_device_only_gpu_is_requested_without_changing_gpu_metadata(self, tmp_path):
+        config = self._workflow({"devices": {"amd.com/gpu": 4, "rdma/hca_shared_devices_a": 1}})
+        pod = self._render(config, tmp_path)
+        main = next(c for c in pod["containers"] if c["name"] == "main")
+        assert main["resources"]["requests"] == main["resources"]["limits"]
+        assert main["resources"]["requests"]["amd.com/gpu"] == 4
+        assert next(e["value"] for e in main["env"] if e["name"] == "GPUS_PER_NODE") == "0"
+        assert "slots=0\n" in (tmp_path / "assets/step=run/role=main/hostfile").read_text()
+
+    def test_other_gpu_device_is_not_a_collision(
+        self,
+    ):
+        config = self._workflow({"gpu_type": "amd.com/gpu", "gpus_per_node": 2, "devices": {"nvidia.com/gpu": 4}})
+        resources = jobset._get_step_resources(config.steps[0])
+        assert resources["amd.com/gpu"] == 2
+        assert resources["nvidia.com/gpu"] == 4
+
+    @pytest.mark.parametrize("field", ["cpus_per_node", "mem_per_node", "ephemeral_storage_per_node"])
+    @pytest.mark.parametrize(
+        "legacy",
+        [{}, {"gpu_type": "amd.com/gpu"}, {"gpus_per_node": 4}, {"gpu_type": "amd.com/gpu", "gpus_per_node": -1}],
+    )
+    def test_devices_do_not_enable_auto_sizing(self, monkeypatch, field, legacy):
+        def unexpected_discovery():
+            pytest.fail("AUTO must reject missing dedicated GPU configuration before querying the cluster")
+
+        monkeypatch.setattr(jobset.k8s_utils, "get_node_resources_by_gpu", unexpected_discovery)
+        config = self._workflow({field: "AUTO", "devices": {"nvidia.com/gpu": 4}, **legacy})
+        with pytest.raises(ValueError, match="require gpu_type and a positive gpus_per_node"):
+            jobset._get_step_resources(config.steps[0])
+
+    @pytest.mark.parametrize("field", ["cpus_per_node", "mem_per_node"])
+    def test_null_auto_alias_also_requires_dedicated_gpus(self, field):
+        config = self._workflow({field: None, "devices": {"amd.com/gpu": 4}})
+        with pytest.raises(ValueError, match="do not enable AUTO sizing"):
+            jobset._get_step_resources(config.steps[0])
+
+    def test_auto_uses_only_the_dedicated_gpu_count(self, monkeypatch):
+        monkeypatch.setattr(
+            jobset.k8s_utils,
+            "get_node_resources_by_gpu",
+            lambda: {GPUType.amd: {"cpu": 80, "memory": 8000, "ephemeral-storage": 16000, "gpu": 8}},
+        )
+        with pytest.warns(UserWarning, match="using gpus_per_node=2"):
+            config = self._workflow(
+                {
+                    "gpu_type": "amd.com/gpu",
+                    "gpus_per_node": 2,
+                    "devices": {"amd.com/gpu": 8, "rdma/hca_shared_devices_a": 1},
+                    "cpus_per_node": "AUTO",
+                    "mem_per_node": "AUTO",
+                    "ephemeral_storage_per_node": "AUTO",
+                }
+            )
+        resources = jobset._get_step_resources(config.steps[0])
+        assert resources == {
+            "amd.com/gpu": 2,
+            "rdma/hca_shared_devices_a": 1,
+            "cpu": "19000m",
+            "memory": 1900,
+            "ephemeral-storage": 3200,
+        }

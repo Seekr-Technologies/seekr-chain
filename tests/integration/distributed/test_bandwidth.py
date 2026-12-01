@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 
 import json
+import os
 import re
 
 import pytest
 
 import seekr_chain
+
+
+@pytest.fixture(scope="session")
+def rdma_gpu_image():
+    """RCCL with container-aware GID auto-selection; preserves the image override."""
+    return os.environ.get(
+        "SEEKR_CHAIN_GPU_IMAGE",
+        "rocm/pytorch:rocm7.0.2_ubuntu24.04_py3.12_pytorch_release_2.6.0",
+    )
 
 
 @pytest.mark.gpu
@@ -63,7 +73,7 @@ class TestBandwidth:
 
         assert data["16384"] > 250
 
-    def test_multi_node(self, test_code_dir, gpu_image):
+    def test_multi_node(self, test_code_dir, rdma_gpu_image):
         config = seekr_chain.WorkflowConfig.model_validate(
             {
                 "name": "test-bandwidth",
@@ -73,18 +83,24 @@ class TestBandwidth:
                 "steps": [
                     {
                         "name": "run",
-                        "image": gpu_image,
+                        "image": rdma_gpu_image,
                         "script": """
                             torchrun --master_addr $MASTER_ADDR --master_port $MASTER_PORT --nnodes $NNODES --nproc-per-node $GPUS_PER_NODE --node_rank=$NODE_RANK job.py
                             """,
+                        # RCCL in rdma_gpu_image handles unmapped container GID entries.
+                        "env": {"NCCL_DEBUG": "INFO", "NCCL_NET": "IB"},
+                        "annotations": {
+                            "k8s.v1.cni.cncf.io/networks": ",".join(f"infra/rdma-rail-{i}" for i in range(8)),
+                        },
                         "resources": {
                             "num_nodes": 2,
                             "gpus_per_node": 8,
                             "gpu_type": "amd.com/gpu",
-                            "cpus_per_node": None,
-                            "mem_per_node": None,
-                            "security": {"privileged": True},
-                            "host_network": True,
+                            "cpus_per_node": 64,
+                            "mem_per_node": "512Gi",
+                            "security": {"privileged": False, "capabilities": ["IPC_LOCK"]},
+                            "devices": {"rdma/hca_shared_devices_a": 1},
+                            "host_network": False,
                         },
                     }
                 ],
