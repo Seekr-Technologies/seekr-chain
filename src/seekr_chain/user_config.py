@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import dotenv
 
@@ -44,7 +44,11 @@ _ENV_VAR_MAP: dict[str, str] = {
     "SEEKRCHAIN_NIX_STORE_HOSTPATH": "nix_store_hostpath",
     "SEEKRCHAIN_NIX_STORE_MAX_SIZE": "nix_store_max_size",
     "SEEKRCHAIN_NIX_COMPRESSION": "nix_compression",
+    "SEEKRCHAIN_ISOLATE_K8S_CLIENTS": "isolate_k8s_clients",
 }
+
+# Retain empty values for fields that require typed validation.
+_PRESERVE_EMPTY_FIELDS = {"isolate_k8s_clients"}
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,10 @@ class UserConfig:
         but ~5x slower and single-threaded; matches cache.nixos.org's
         historical format. ``"BZIP2"`` and ``"GZIP"`` are supported by nix
         but rarely chosen.
+    isolate_k8s_clients :
+        Use a private Kubernetes client without changing Kubernetes'
+        process-wide default configuration. Defaults to ``False``.
+        Read at startup; changing modes requires a process restart.
     """
 
     datastore_root: str | None = None
@@ -132,6 +140,7 @@ class UserConfig:
     nix_store_hostpath: str | None = None
     nix_store_max_size: str | None = None
     nix_compression: NixCompression | None = None
+    isolate_k8s_clients: bool = False
 
 
 def _find_file_walking_up(filename: str) -> Path | None:
@@ -148,9 +157,17 @@ def _read_toml(path: Path) -> dict:
         return tomllib.load(f)
 
 
+def _parse_bool(value: Any, *, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    raise ValueError(f"{field} must be true or false")
+
+
 def _load_config() -> UserConfig:
     """Load and merge all configuration sources, returning a UserConfig."""
-    values: dict[str, str] = {}
+    values: dict[str, Any] = {}
 
     # 4. Global user config (~/.seekrchain.toml) — lowest priority, load first
     global_config = Path.home() / _CONFIG_FILENAME
@@ -167,12 +184,14 @@ def _load_config() -> UserConfig:
     if dotenv_path:
         env_values = dotenv.dotenv_values(dotenv_path)
         for env_var, field in _ENV_VAR_MAP.items():
-            if value := env_values.get(env_var):
+            value = env_values.get(env_var)
+            if value is not None and (value != "" or field in _PRESERVE_EMPTY_FIELDS):
                 values[field] = value
 
     # 1. Environment variables (highest priority)
     for env_var, field in _ENV_VAR_MAP.items():
-        if value := os.environ.get(env_var):
+        value = os.environ.get(env_var)
+        if value is not None and (value != "" or field in _PRESERVE_EMPTY_FIELDS):
             values[field] = value
 
     return UserConfig(
@@ -190,6 +209,7 @@ def _load_config() -> UserConfig:
         nix_store_hostpath=values.get("nix_store_hostpath"),
         nix_store_max_size=values.get("nix_store_max_size"),
         nix_compression=values.get("nix_compression"),
+        isolate_k8s_clients=_parse_bool(values.get("isolate_k8s_clients", False), field="isolate_k8s_clients"),
     )
 
 
