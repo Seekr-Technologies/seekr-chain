@@ -1,11 +1,26 @@
 """Tests for the layered user configuration system."""
 
+import os
 from unittest.mock import patch
 
 import pytest
 
 from seekr_chain.user_config import _ENV_VAR_MAP, _load_config
 from tests.unit.conftest import no_dotenv, no_toml_files
+
+
+@pytest.fixture
+def config_project(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    (home / ".seekrchain.toml").write_text("")
+    (project / ".seekrchain.toml").write_text("")
+    (project / ".env").write_text("")
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(os, "environ", {"HOME": str(home)})
+    return project, home
 
 
 class TestLoadConfig:
@@ -103,16 +118,86 @@ class TestAllConfigFields:
     unset default for every field, so a new config field needs no new test.
     """
 
-    @pytest.mark.parametrize("env_var,field", list(_ENV_VAR_MAP.items()))
+    @pytest.mark.parametrize("env_var,field", [(k, v) for k, v in _ENV_VAR_MAP.items() if v != "isolate_k8s_clients"])
     def test_env_var_sets_its_field(self, monkeypatch, env_var, field):
         monkeypatch.setenv(env_var, "test-value")
         with no_dotenv(), no_toml_files():
             cfg = _load_config()
         assert getattr(cfg, field) == "test-value"
 
-    @pytest.mark.parametrize("env_var,field", list(_ENV_VAR_MAP.items()))
+    @pytest.mark.parametrize("env_var,field", [(k, v) for k, v in _ENV_VAR_MAP.items() if v != "isolate_k8s_clients"])
     def test_field_defaults_to_none_when_unset(self, monkeypatch, env_var, field):
         monkeypatch.delenv(env_var, raising=False)
         with no_dotenv(), no_toml_files():
             cfg = _load_config()
         assert getattr(cfg, field) is None
+
+
+class TestEmptySourceValues:
+    @pytest.mark.parametrize("source", ["env", "dotenv"])
+    def test_empty_boolean_overrides_toml(self, config_project, monkeypatch, source):
+        project, _ = config_project
+        (project / ".seekrchain.toml").write_text("isolate_k8s_clients = true\n")
+        if source == "env":
+            monkeypatch.setenv("SEEKRCHAIN_ISOLATE_K8S_CLIENTS", "")
+        else:
+            (project / ".env").write_text("SEEKRCHAIN_ISOLATE_K8S_CLIENTS=\n")
+        with pytest.raises(ValueError) as error:
+            _load_config()
+        assert str(error.value) == "isolate_k8s_clients must be true or false"
+
+    @pytest.mark.parametrize("source", ["env", "dotenv"])
+    def test_empty_string_falls_back_to_toml(self, config_project, monkeypatch, source):
+        project, _ = config_project
+        (project / ".seekrchain.toml").write_text('datastore_root = "from-toml"\n')
+        if source == "env":
+            monkeypatch.setenv("SEEKRCHAIN_DATASTORE_ROOT", "")
+        else:
+            (project / ".env").write_text("SEEKRCHAIN_DATASTORE_ROOT=\n")
+        assert _load_config().datastore_root == "from-toml"
+
+
+class TestKubernetesIsolationSetting:
+    def test_defaults_to_legacy_mode(self, config_project):
+        assert _load_config().isolate_k8s_clients is False
+
+    @pytest.mark.parametrize("value,expected", [("true", True), ("TrUe", True), ("false", False), ("FaLsE", False)])
+    def test_environment_boolean(self, config_project, monkeypatch, value, expected):
+        monkeypatch.setenv("SEEKRCHAIN_ISOLATE_K8S_CLIENTS", value)
+        assert _load_config().isolate_k8s_clients is expected
+
+    @pytest.mark.parametrize("value", ["", " true", "false ", "1", "secret-invalid-value"])
+    def test_invalid_environment_is_rejected_without_echoing_value(self, config_project, monkeypatch, value):
+        monkeypatch.setenv("SEEKRCHAIN_ISOLATE_K8S_CLIENTS", value)
+        with pytest.raises(ValueError) as error:
+            _load_config()
+        assert str(error.value) == "isolate_k8s_clients must be true or false"
+
+    @pytest.mark.parametrize("value,expected", [("true", True), ("false", False), ('"TrUe"', True), ('"FaLsE"', False)])
+    def test_toml_boolean(self, config_project, value, expected):
+        project, _ = config_project
+        (project / ".seekrchain.toml").write_text(f"isolate_k8s_clients = {value}\n")
+        assert _load_config().isolate_k8s_clients is expected
+
+    @pytest.mark.parametrize("value", ['""', '" true"', '"false "', '"1"', "0", "1", "[]", '"secret-invalid-value"'])
+    def test_invalid_toml_boolean_is_rejected(self, config_project, value):
+        project, _ = config_project
+        (project / ".seekrchain.toml").write_text(f"isolate_k8s_clients = {value}\n")
+        with pytest.raises(ValueError) as error:
+            _load_config()
+        assert str(error.value) == "isolate_k8s_clients must be true or false"
+
+    def test_boolean_sources_follow_precedence(self, config_project, monkeypatch):
+        project, home = config_project
+        (home / ".seekrchain.toml").write_text("isolate_k8s_clients = true\n")
+        (project / ".seekrchain.toml").write_text("isolate_k8s_clients = false\n")
+        dotenv_file = project / ".env"
+        dotenv_file.write_text("SEEKRCHAIN_ISOLATE_K8S_CLIENTS=true\n")
+        assert _load_config().isolate_k8s_clients is True
+        monkeypatch.setenv("SEEKRCHAIN_ISOLATE_K8S_CLIENTS", "false")
+        assert _load_config().isolate_k8s_clients is False
+        monkeypatch.delenv("SEEKRCHAIN_ISOLATE_K8S_CLIENTS")
+        dotenv_file.write_text("")
+        assert _load_config().isolate_k8s_clients is False
+        (project / ".seekrchain.toml").write_text("")
+        assert _load_config().isolate_k8s_clients is True

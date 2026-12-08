@@ -40,6 +40,19 @@ SEEKRCHAIN_DATASTORE_ROOT=s3://my-bucket/seekr-chain/
 
 > **Note:** `.env` files are commonly used for secrets and are expected to be gitignored. For a committed team default, use `.seekrchain.toml` instead.
 
+## Kubernetes client isolation
+
+By default, loading the kubeconfig changes the Kubernetes Python client's process-wide
+default, as in previous releases. Set `SEEKRCHAIN_ISOLATE_K8S_CLIENTS=true` in the
+environment or `.env`, or set `isolate_k8s_clients = true` in either TOML file,
+to use a private client instead. The source precedence above applies. String values
+`true` and `false` are case-insensitive; TOML also accepts boolean `true` and
+`false`. Other values are rejected. The default is `false`.
+
+The mode is read at startup; restart the process to change it. Resetting the client
+reloads connection settings but does not reload the mode, and is not a concurrent
+identity-switching mechanism. Use one fixed identity per process.
+
 ## Job labels
 
 Set `labels` on a workflow to apply Kubernetes labels to its controller, every
@@ -71,6 +84,7 @@ seekr-chain labels are reserved.
 
 | Setting | Env var | TOML key | Description |
 |---------|---------|----------|-------------|
+| Kubernetes client isolation | `SEEKRCHAIN_ISOLATE_K8S_CLIENTS` | `isolate_k8s_clients` | Opt in to a private Kubernetes connection; defaults to false. |
 | Datastore root | `SEEKRCHAIN_DATASTORE_ROOT` | `datastore_root` | S3 path where job data is stored, e.g. `s3://my-bucket/seekr-chain/` |
 | Controller ServiceAccount | `SEEKRCHAIN_SERVICE_ACCOUNT` | `service_account` | ServiceAccount for the controller pod; defaults to automatic detection. |
 | Step ServiceAccount | `SEEKRCHAIN_STEP_SERVICE_ACCOUNT` | `step_service_account` | Optional ServiceAccount for step pods; when unset, Kubernetes uses the namespace default. |

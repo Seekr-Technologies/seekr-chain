@@ -9,6 +9,7 @@ test that keeps client construction from drifting back out of the module.
 import re
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +34,15 @@ _RAW_CONSTRUCTION = re.compile(
 # Cached client accessors. `namespace` is cached too but is a str, so the
 # identity-based assertions below don't apply to it.
 CLIENTS = ["core_v1", "batch_v1", "custom_objects"]
+
+
+@pytest.fixture(autouse=True)
+def legacy_k8s_mode(monkeypatch):
+    monkeypatch.setattr(
+        k8s_api,
+        "config",
+        replace(k8s_api.config, isolate_k8s_clients=False),
+    )
 
 
 @pytest.fixture

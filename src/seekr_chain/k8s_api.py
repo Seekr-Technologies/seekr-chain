@@ -6,7 +6,7 @@ Building a client parses the kubeconfig and sets up TLS, which is wasted work
 when repeated — and the clients are safe to share, so ``kube`` builds each one
 once and hands out the same instance forever. Nothing else in the package should
 call ``kubernetes.config.*`` or ``kubernetes.client.*Api()`` directly;
-``tests/unit/test_k8s_api.py`` has a guard test that enforces this.
+``tests/unit/backends/k8s/test_k8s_api.py`` has a guard test that enforces this.
 
 The one sanctioned exception is ``backends/k8s/resources/controller/``, which
 ships standalone into the controller pod and cannot import ``seekr_chain``.
@@ -21,6 +21,12 @@ Usage::
 
     kube.core_v1.list_namespaced_pod(namespace=kube.namespace)
 
+By default kubeconfig loading changes Kubernetes' process-wide default. Set
+``SEEKRCHAIN_ISOLATE_K8S_CLIENTS=true`` at startup to use a private connection
+instead. Configuration source precedence is documented in the configuration
+reference. Restart to change modes; reset only reloads the kubeconfig and is
+not a concurrent identity-switching mechanism. Use one identity per process.
+
 Downstream code keeps taking clients as explicit arguments (see
 ``workflow_state.py``); this module owns *construction*, not plumbing.
 """
@@ -31,6 +37,8 @@ import threading
 from functools import lru_cache
 
 import kubernetes
+
+from .user_config import config
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +82,15 @@ def load_kubeconfig() -> None:
     """Load kubeconfig once with a friendly error on failure."""
     with _lock:
         try:
-            kubernetes.config.load_kube_config(config_file=os.environ.get("KUBECONFIG"))
+            if config.isolate_k8s_clients:
+                if "_api_client" not in kube.__dict__:
+                    configuration = kubernetes.client.Configuration()
+                    kubernetes.config.load_kube_config(
+                        config_file=os.environ.get("KUBECONFIG"), client_configuration=configuration
+                    )
+                    kube.__dict__["_api_client"] = kubernetes.client.ApiClient(configuration=configuration)
+            else:
+                kubernetes.config.load_kube_config(config_file=os.environ.get("KUBECONFIG"))
         except kubernetes.config.ConfigException as e:
             raise RuntimeError(
                 f"Failed to load Kubernetes config: {e}\n\n"
@@ -90,17 +106,29 @@ class _KubeApi:
     @_lazy
     def core_v1(self) -> kubernetes.client.CoreV1Api:
         load_kubeconfig()
-        return kubernetes.client.CoreV1Api()
+        return (
+            kubernetes.client.CoreV1Api(self.__dict__["_api_client"])
+            if config.isolate_k8s_clients
+            else kubernetes.client.CoreV1Api()
+        )
 
     @_lazy
     def batch_v1(self) -> kubernetes.client.BatchV1Api:
         load_kubeconfig()
-        return kubernetes.client.BatchV1Api()
+        return (
+            kubernetes.client.BatchV1Api(self.__dict__["_api_client"])
+            if config.isolate_k8s_clients
+            else kubernetes.client.BatchV1Api()
+        )
 
     @_lazy
     def custom_objects(self) -> kubernetes.client.CustomObjectsApi:
         load_kubeconfig()
-        return kubernetes.client.CustomObjectsApi()
+        return (
+            kubernetes.client.CustomObjectsApi(self.__dict__["_api_client"])
+            if config.isolate_k8s_clients
+            else kubernetes.client.CustomObjectsApi()
+        )
 
     @_lazy
     def namespace(self) -> str:
