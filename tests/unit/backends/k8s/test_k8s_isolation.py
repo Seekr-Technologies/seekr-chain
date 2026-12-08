@@ -196,6 +196,8 @@ class TestKubernetesClientIsolation:
     def test_reset_keeps_old_client_usable_and_reloads(self, configs, monkeypatch):
         monkeypatch.setattr(k8s_api, "config", replace(k8s_api.config, isolate_k8s_clients=True))
         old = k8s_api.kube.core_v1
+        transport = RecordingTransport()
+        old.api_client.rest_client = transport
         write_config(configs, "https://new.invalid", "new")
         k8s_api.kube.reset()
         new = k8s_api.kube.core_v1
@@ -204,8 +206,6 @@ class TestKubernetesClientIsolation:
             "https://new.invalid",
             "new",
         ]
-        transport = RecordingTransport()
-        old.api_client.rest_client = transport
         new.api_client.rest_client = transport
         old.list_namespace(_preload_content=False)
         new.list_namespace(_preload_content=False)
