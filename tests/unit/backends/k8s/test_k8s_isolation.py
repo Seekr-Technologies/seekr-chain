@@ -229,7 +229,8 @@ class TestKubernetesClientIsolation:
         real_load = kubernetes.config.load_kube_config
         real_get = k8s_api._lazy.__get__
 
-        # Synchronize only the loader and descriptor boundary; loading remains real.
+        # Signal at the descriptor before the competing access waits for initialization;
+        # the first access is held at the loader boundary until that signal arrives.
         def held_load(*args, **kwargs):
             loading.set()
             assert release.wait(5)
@@ -265,7 +266,8 @@ class TestKubernetesClientIsolation:
         configs.write_text(text)
         real_load_token = KubeConfigLoader._load_user_token
 
-        # Token-file auth has no expiry itself: attach controlled expiry after the real loader reads it.
+        # Token-file auth has no expiry itself; force expiry after the real loader reads it
+        # so the request exercises its refresh hook and rereads the token file.
         def expiring_token(loader):
             loaded = real_load_token(loader)
             loader.expiry = datetime(2000, 1, 1, tzinfo=timezone.utc)
