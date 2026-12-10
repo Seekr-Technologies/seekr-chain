@@ -26,7 +26,7 @@ def emit_event(
     event_type: str = "Normal",
 ) -> None:
     """Emit a Kubernetes Event on the controller Job. Best-effort — never raises."""
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     try:
         k8s_v1.create_namespaced_event(
             namespace=namespace,
