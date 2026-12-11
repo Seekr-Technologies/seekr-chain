@@ -56,6 +56,17 @@ def _validate_labels(labels: dict[str, str] | None) -> dict[str, str] | None:
     return labels
 
 
+def _validate_annotations(annotations: dict[str, str] | None) -> dict[str, str] | None:
+    """Validate annotation keys; annotation values are unrestricted strings."""
+    for key in annotations or {}:
+        prefix, separator, name = key.rpartition("/")
+        if separator and (len(prefix) > 253 or not _K8S_LABEL_PREFIX_RE.fullmatch(prefix)):
+            raise ValueError(f"annotation key {key!r} has an invalid DNS prefix")
+        if len(name) > 63 or not _K8S_LABEL_NAME_RE.fullmatch(name):
+            raise ValueError(f"annotation key {key!r} has an invalid name")
+    return annotations
+
+
 class NodeAffinityRule(BaseModel):
     """Schedule based on node properties (hostname or labels).
 
@@ -210,8 +221,14 @@ class ResourceConfig(BaseModel):
     persistent_volume_claims : PVCs to mount in this step
     shm_size : Shared memory size (e.g. ``"64M"``, ``"8G"``, or ``"UNLIMITED"``)
     security : Security context
-    host_network : Use host networking (default: ``false``). Enable for multi-node jobs that
-        need InfiniBand/RDMA and do not have an SR-IOV or RDMA device plugin configured.
+    devices : Device-plugin resource requests per node (e.g.
+        ``{"rdma/hca_shared_devices_a": 1}``). Positive integer counts are applied
+        equally to Kubernetes requests and limits. Prefer ``gpu_type`` and
+        ``gpus_per_node`` for GPUs: devices do not enable AUTO sizing or GPU
+        environment metadata. A device matching ``gpu_type`` is ignored with a
+        warning; ``gpus_per_node`` wins, including when it is zero.
+    host_network : Use host networking (default: ``false``). Shared RDMA device
+        plugins may still require this for access to host network interfaces.
     """
 
     class PersistentVolumeClaim(BaseModel):
@@ -232,9 +249,13 @@ class ResourceConfig(BaseModel):
         Parameters
         ----------
         privileged : Run containers in privileged mode
+        capabilities : Additional Linux capabilities for the main container, using
+            Kubernetes names without the ``CAP_`` prefix (e.g. ``["IPC_LOCK"]``
+            for RDMA memory registration). Empty by default.
         """
 
         privileged: bool = False
+        capabilities: list[str] = Field(default_factory=list)
 
     num_nodes: int = 1
     cpus_per_node: int | str | Literal["AUTO"] | None = 4
@@ -246,6 +267,36 @@ class ResourceConfig(BaseModel):
     shm_size: str = "8G"
     security: SecurityContext = SecurityContext()
     host_network: bool = False
+    devices: dict[str, Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=dict)
+
+    @field_validator("devices")
+    @classmethod
+    def _validate_devices(cls, devices: dict[str, int]) -> dict[str, int]:
+        for key in devices:
+            prefix, separator, name = key.partition("/")
+            if (
+                not separator
+                or len(prefix) > 253
+                or not _K8S_LABEL_PREFIX_RE.fullmatch(prefix)
+                or len(name) > 63
+                or not _K8S_LABEL_NAME_RE.fullmatch(name)
+                or prefix in {"kubernetes.io", "k8s.io"}
+                or prefix.endswith((".kubernetes.io", ".k8s.io"))
+            ):
+                raise ValueError(f"Invalid device resource {key!r}: use a qualified device-plugin name")
+        return devices
+
+    @model_validator(mode="after")
+    def _warn_gpu_device_overlap(self) -> Self:
+        if self.gpu_type is not None and self.gpu_type.value in self.devices:
+            warnings.warn(
+                f"devices[{self.gpu_type.value!r}] is ignored because it matches gpu_type; "
+                f"using gpus_per_node={self.gpus_per_node}. "
+                "Configure GPUs through gpu_type/gpus_per_node instead.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
 
 
 class FailurePolicy(BaseModel):
@@ -513,6 +564,8 @@ class SingleRoleStepConfig(RoleSpecConfig):
     depends_on: Optional[list[DependsOnEntry]] = Field(default=None, validate_default=True)
     failure_policy: FailurePolicy | None = None
     optional: bool = False
+    annotations: Optional[dict[str, str]] = None
+    """Worker pod annotations; step values override workflow values for every role."""
     labels: Optional[dict[str, str]] = None
 
     @field_validator("depends_on", mode="after")
@@ -520,6 +573,7 @@ class SingleRoleStepConfig(RoleSpecConfig):
     def _normalize_depends_on(cls, v):
         return _normalize_depends_on_entries(v)
 
+    _validate_annotations = field_validator("annotations")(_validate_annotations)
     _validate_labels = field_validator("labels")(_validate_labels)
 
     @pydantic.model_validator(mode="after")
@@ -567,8 +621,11 @@ class MultiRoleStepConfig(BaseModel):
     failure_policy: FailurePolicy | None = None
     optional: bool = False
     roles: list[RoleSpecConfig]
+    annotations: Optional[dict[str, str]] = None
+    """Worker pod annotations; step values override workflow values for every role."""
     labels: Optional[dict[str, str]] = None
 
+    _validate_annotations = field_validator("annotations")(_validate_annotations)
     _validate_labels = field_validator("labels")(_validate_labels)
 
     @field_validator("name")
@@ -660,6 +717,8 @@ class WorkflowConfig(BaseModel):
     affinity: Optional[list[AffinityRule]] = None
     scheduling: Optional[SchedulingConfig] = None
     logging: LoggingConfig = LoggingConfig()
+    annotations: Optional[dict[str, str]] = None
+    """Worker pod annotations; step values override workflow values for every role."""
     labels: Optional[dict[str, str]] = None
     """Labels applied to the controller and every worker JobSet and pod.
 
@@ -667,6 +726,7 @@ class WorkflowConfig(BaseModel):
     Step labels override these labels on that step's worker JobSet and pods.
     """
 
+    _validate_annotations = field_validator("annotations")(_validate_annotations)
     _validate_labels = field_validator("labels")(_validate_labels)
 
     controller_image: Optional[str] = None

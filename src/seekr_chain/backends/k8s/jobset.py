@@ -608,6 +608,7 @@ def _build_role_context(
         "replicas": role_config.resources.num_nodes,
         "image": resolve_image(main_image),
         "privileged": role_config.resources.security.privileged,
+        "capabilities": role_config.resources.security.capabilities,
         "resources": _get_step_resources(role_config),
         "env": _normalize_env(raw_env),
         "pvcs": pvcs,
@@ -756,18 +757,28 @@ def _get_step_resources(config) -> dict:
     MEM_RESOURCE_MARGIN = 0.95
     ES_RESOURCE_MARGIN = 0.80
 
+    gpu_type = config.resources.gpu_type
     resources = {
-        "cpu": config.resources.cpus_per_node,
-        "memory": config.resources.mem_per_node,
-        "ephemeral-storage": config.resources.ephemeral_storage_per_node,
+        key: count for key, count in config.resources.devices.items() if gpu_type is None or key != gpu_type.value
     }
+    resources.update(
+        {
+            "cpu": config.resources.cpus_per_node,
+            "memory": config.resources.mem_per_node,
+            "ephemeral-storage": config.resources.ephemeral_storage_per_node,
+        }
+    )
+    if any(resources[key] in [None, "AUTO"] for key in ("cpu", "memory", "ephemeral-storage")):
+        if gpu_type is None or config.resources.gpus_per_node <= 0:
+            raise ValueError(
+                "AUTO resources require gpu_type and a positive gpus_per_node; "
+                "GPUs requested through devices do not enable AUTO sizing"
+            )
     if config.resources.gpus_per_node:
         resources[config.resources.gpu_type.value] = config.resources.gpus_per_node
 
     # If CPU or MEMORY unset, infer from GPUs
     if resources["cpu"] in [None, "AUTO"]:
-        if not config.resources.gpu_type:
-            raise ValueError("Unable to infer CPU without setting GPUs")
         # This call is cached, so we can do it as needed
         node_resources = k8s_utils.get_node_resources_by_gpu()[config.resources.gpu_type]
         cpus_per_gpu = node_resources["cpu"] / node_resources["gpu"] * CPU_RESOURCE_MARGIN
@@ -775,16 +786,12 @@ def _get_step_resources(config) -> dict:
         logger.info(f"Inferring CPUs/GPU: {cpus_per_gpu}/GPU -> {resources['cpu']}")
 
     if resources["memory"] in [None, "AUTO"]:
-        if not config.resources.gpu_type:
-            raise ValueError("Unable to infer MEMORY without setting GPUs")
         node_resources = k8s_utils.get_node_resources_by_gpu()[config.resources.gpu_type]
         memory_per_gpu = MEM_RESOURCE_MARGIN * node_resources["memory"] / node_resources["gpu"]
         resources["memory"] = int(memory_per_gpu * config.resources.gpus_per_node)
         logger.info(f"Inferring MEM/GPU: {format_bytes(memory_per_gpu)}/GPU -> {format_bytes(resources['memory'])}")
 
     if resources["ephemeral-storage"] in [None, "AUTO"]:
-        if not config.resources.gpu_type:
-            raise ValueError("Unable to infer EPHEMERAL_STORAGE without setting GPUs")
         node_resources = k8s_utils.get_node_resources_by_gpu()[config.resources.gpu_type]
         es_per_gpu = ES_RESOURCE_MARGIN * node_resources["ephemeral-storage"] / node_resources["gpu"]
         resources["ephemeral-storage"] = int(es_per_gpu * config.resources.gpus_per_node)
@@ -971,6 +978,7 @@ def build_jobset_context(
         "affinity": affinity,
         "pack_groups": pack_groups,
         "labels": _build_jobset_labels(workflow_config, step_config),
+        "annotations": {**(workflow_config.annotations or {}), **(step_config.annotations or {})},
         "roles": [
             _build_role_context(
                 role_config=role_config,

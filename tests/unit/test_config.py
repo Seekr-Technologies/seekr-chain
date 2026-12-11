@@ -5,7 +5,7 @@ import datetime
 import pytest
 from pydantic import ValidationError
 
-from seekr_chain.config import DependsOnCondition, EnvSource, SecretRefSource, WorkflowConfig
+from seekr_chain.config import DependsOnCondition, EnvSource, ResourceConfig, SecretRefSource, WorkflowConfig
 
 
 def _minimal_step(name, depends_on=None):
@@ -13,6 +13,80 @@ def _minimal_step(name, depends_on=None):
     if depends_on is not None:
         step["depends_on"] = depends_on
     return step
+
+
+class TestSecurityCapabilities:
+    def test_capabilities_default_empty(self):
+        first = ResourceConfig()
+        second = ResourceConfig()
+        assert first.security.capabilities == []
+        first.security.capabilities.append("IPC_LOCK")
+        assert second.security.capabilities == []
+
+    def test_add_capability_without_privileged_mode(self):
+        config = ResourceConfig(security={"capabilities": ["IPC_LOCK"]})
+        assert config.security.capabilities == ["IPC_LOCK"]
+        assert config.security.privileged is False
+        assert ResourceConfig.model_validate(config.model_dump()) == config
+
+
+class TestDevices:
+    def test_default_empty(self):
+        assert ResourceConfig().devices == {}
+
+    @pytest.mark.parametrize(
+        "name",
+        ["amd.com/gpu", "nvidia.com/gpu", "habana.ai/gaudi", "nvidia.com/mig-1g.5gb", "example.com/fpga"],
+    )
+    def test_gpu_and_arbitrary_device_names_do_not_set_gpu_metadata(self, name):
+        config = ResourceConfig(devices={name: 4})
+        assert config.devices == {name: 4}
+        assert config.gpu_type is None
+        assert config.gpus_per_node == 0
+
+    @pytest.mark.parametrize("count", [0, 4, 8])
+    def test_selected_gpu_collision_warns_without_mutating_devices(self, count):
+        devices = {"amd.com/gpu": 8, "rdma/hca_shared_devices_a": 1}
+        with pytest.warns(UserWarning, match=f"using gpus_per_node={count}"):
+            config = ResourceConfig(gpu_type="amd.com/gpu", gpus_per_node=count, devices=devices)
+        assert config.devices == devices
+        assert config.gpus_per_node == count
+
+    def test_default_device_maps_are_independent(self):
+        first = ResourceConfig()
+        second = ResourceConfig()
+        first.devices["example.com/fpga"] = 1
+        assert second.devices == {}
+
+    def test_valid_device_resources(self):
+        resources = {"rdma/hca_shared_devices_a": 1, "example.com/device": 2}
+        assert ResourceConfig(devices=resources).devices == resources
+
+    @pytest.mark.parametrize("count", [0, -1, 1.5, True, "1"])
+    def test_rejects_invalid_counts(self, count):
+        with pytest.raises(ValidationError):
+            ResourceConfig(devices={"rdma/hca_shared_devices_a": count})
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "cpu",
+            "memory",
+            "ephemeral-storage",
+            "gpu",
+            "/device",
+            "rdma/",
+            "rdma/bad/name",
+            "bad_prefix/device",
+            "rdma/bad name",
+            "kubernetes.io/device",
+            "example.k8s.io/device",
+            "rdma/" + "a" * 64,
+        ],
+    )
+    def test_rejects_invalid_or_reserved_names(self, name):
+        with pytest.raises(ValidationError, match="Invalid device resource"):
+            ResourceConfig(devices={name: 1})
 
 
 class TestDependsOnValidation:
@@ -263,3 +337,51 @@ class TestArtifactTtl:
     def test_explicit_value_is_parsed(self):
         config = WorkflowConfig(name="test", steps=[_minimal_step("a")], artifact_ttl="30d")
         assert config.artifact_ttl == datetime.timedelta(days=30)
+
+
+class TestAnnotations:
+    @pytest.mark.parametrize("multi_role", [False, True])
+    @pytest.mark.parametrize(
+        "annotations", [None, {}, {"example.com/key": "line1\nline2", "json": '{"x":true}', "long": "x" * 100}]
+    )
+    def test_roundtrip(self, multi_role, annotations):
+        step = {"name": "train", "roles": [_minimal_step("worker")]} if multi_role else _minimal_step("train")
+        step["annotations"] = annotations
+        config = WorkflowConfig(name="test", steps=[step], annotations=annotations)
+        assert config.annotations == annotations
+        assert config.steps[0].annotations == annotations
+        assert WorkflowConfig.model_validate_json(config.model_dump_json()) == config
+
+    def test_omission_and_host_network_are_independent(self):
+        step = _minimal_step("train")
+        config = WorkflowConfig(name="test", steps=[step])
+        assert config.annotations is None
+        assert config.steps[0].annotations is None
+        step.update(annotations={"k8s.v1.cni.cncf.io/networks": "any"}, resources={"host_network": True})
+        assert WorkflowConfig(name="test", steps=[step]).steps[0].resources.host_network is True
+
+    @pytest.mark.parametrize(
+        "key", ["", "/name", "bad prefix/name", "a/b/c", "-name", "a" * 64, "a" * 254 + "/name", "name\n"]
+    )
+    @pytest.mark.parametrize("scope", ["workflow", "single", "multi"])
+    def test_invalid_keys(self, key, scope):
+        step = {"name": "train", "roles": [_minimal_step("worker")]} if scope == "multi" else _minimal_step("train")
+        kwargs = {"annotations": {key: "anything"}} if scope == "workflow" else {}
+        if scope != "workflow":
+            step["annotations"] = {key: "anything"}
+        with pytest.raises(ValidationError, match="annotation key"):
+            WorkflowConfig(name="test", steps=[step], **kwargs)
+
+    @pytest.mark.parametrize("value", [True, None, 123, ["net"]])
+    def test_values_must_be_strings(self, value):
+        with pytest.raises(ValidationError):
+            WorkflowConfig(name="test", steps=[_minimal_step("train")], annotations={"key": value})
+
+    def test_no_role_or_resource_field_or_networks_alias(self):
+        with pytest.raises(ValidationError, match="Extra inputs"):
+            ResourceConfig(networks=["net"])
+        with pytest.raises(ValidationError, match="Extra inputs"):
+            ResourceConfig(annotations={"key": "value"})
+        role = {**_minimal_step("worker"), "annotations": {"key": "value"}}
+        with pytest.raises(ValidationError, match="Extra inputs"):
+            WorkflowConfig(name="test", steps=[{"name": "train", "roles": [role]}])

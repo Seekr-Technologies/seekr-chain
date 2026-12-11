@@ -67,6 +67,12 @@ spec:
         {% endif %}
         template:
           metadata:
+            {% if annotations %}
+            annotations:
+              {% for k, v in annotations.items() %}
+              {{ k | tojson }}: {{ v | tojson }}
+              {% endfor %}
+            {% endif %}
             labels:
               seekr-chain/role: {{ role.name }}
               seekr-chain/job-id: {{ job_id }}
@@ -188,6 +194,10 @@ spec:
               image: {{ role.image }}
               securityContext:
                 privileged: {{ role.privileged | to_yaml_bool }}
+                {% if role.capabilities %}
+                capabilities:
+                  add: {{ role.capabilities | tojson }}
+                {% endif %}
                 {% if role.nix_volume %}
                 # Nix itself coordinates the shared store as root, then drops
                 # each derivation to a nixbld build user inside the runner.

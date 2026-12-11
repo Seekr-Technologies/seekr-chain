@@ -337,10 +337,11 @@ class TestControllerJobsetStatusSyncSidecar:
             s3_secret_name=s3_secret_name,
         )
 
-    def test_controller_labels_propagate_to_its_pod(self):
+    def test_controller_labels_propagate_but_annotations_do_not(self):
         config = WorkflowConfig(
             name="t",
             labels={"team.example.com/project": "alpha", "seekr-chain/user": "alice"},
+            annotations={"example.com/worker-only": "workflow"},
             steps=[{"name": "a", "image": "ubuntu", "script": "echo hi"}],
         )
         jobset = _build_controller_jobset(
@@ -361,6 +362,11 @@ class TestControllerJobsetStatusSyncSidecar:
         assert jobset["metadata"]["labels"]["team.example.com/project"] == "alpha"
         assert pod_labels["team.example.com/project"] == "alpha"
         assert pod_labels["seekr-chain/user"] == "alice"
+        assert "example.com/worker-only" not in jobset["metadata"].get("annotations", {})
+        job = jobset["spec"]["replicatedJobs"][0]
+        assert "example.com/worker-only" not in job.get("metadata", {}).get("annotations", {})
+        assert "example.com/worker-only" not in job["template"].get("metadata", {}).get("annotations", {})
+        assert "example.com/worker-only" not in job["template"]["spec"]["template"]["metadata"].get("annotations", {})
 
     def test_controller_container_env_carries_s3_creds_and_remote_status_path(self):
         jobset = self._build()
